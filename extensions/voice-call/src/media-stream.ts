@@ -1,10 +1,12 @@
 /**
  * Media Stream Handler
  *
- * Handles bidirectional audio streaming between Twilio and the AI services.
- * - Receives mu-law audio from Twilio via WebSocket
+ * Handles bidirectional audio streaming between telephony providers and AI services.
+ * - Receives mu-law audio from provider via WebSocket
  * - Forwards to OpenAI Realtime STT for transcription
- * - Sends TTS audio back to Twilio
+ * - Sends TTS audio back to provider
+ *
+ * Supports multiple providers (Twilio, Telnyx) via the MediaStreamProtocol interface.
  */
 
 import type { IncomingMessage } from "node:http";
@@ -15,12 +17,120 @@ import type {
   RealtimeSTTSession,
 } from "./providers/stt-openai-realtime.js";
 
+// ---------------------------------------------------------------------------
+// Provider-agnostic protocol interface
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalized incoming media stream message.
+ */
+export type MediaStreamMessage =
+  | { event: "connected" }
+  | { event: "start"; streamId: string; callId: string }
+  | { event: "media"; payload: string }
+  | { event: "stop" }
+  | { event: "mark"; name: string }
+  | { event: "dtmf"; digit: string }
+  | { event: "error"; detail: string };
+
+/**
+ * Protocol adapter for provider-specific WebSocket message formats.
+ */
+export interface MediaStreamProtocol {
+  /** Parse a raw JSON message into a normalized MediaStreamMessage. */
+  parseMessage(raw: unknown): MediaStreamMessage | null;
+  /** Format an outgoing audio payload message. */
+  formatAudioMessage(streamId: string, base64Audio: string): unknown;
+  /** Format a mark message. */
+  formatMarkMessage(streamId: string, name: string): unknown;
+  /** Format a clear-audio message. */
+  formatClearMessage(streamId: string): unknown;
+}
+
+/**
+ * Twilio media stream protocol.
+ */
+export const TwilioProtocol: MediaStreamProtocol = {
+  parseMessage(raw: unknown): MediaStreamMessage | null {
+    const msg = raw as TwilioMediaMessage;
+    switch (msg.event) {
+      case "connected":
+        return { event: "connected" };
+      case "start":
+        return {
+          event: "start",
+          streamId: msg.streamSid || "",
+          callId: msg.start?.callSid || "",
+        };
+      case "media":
+        return { event: "media", payload: msg.media?.payload || "" };
+      case "stop":
+        return { event: "stop" };
+      case "mark":
+        return { event: "mark", name: msg.mark?.name || "" };
+      default:
+        return null;
+    }
+  },
+  formatAudioMessage(streamId: string, base64Audio: string) {
+    return { event: "media", streamSid: streamId, media: { payload: base64Audio } };
+  },
+  formatMarkMessage(streamId: string, name: string) {
+    return { event: "mark", streamSid: streamId, mark: { name } };
+  },
+  formatClearMessage(streamId: string) {
+    return { event: "clear", streamSid: streamId };
+  },
+};
+
+/**
+ * Telnyx media stream protocol.
+ */
+export const TelnyxProtocol: MediaStreamProtocol = {
+  parseMessage(raw: unknown): MediaStreamMessage | null {
+    const msg = raw as TelnyxMediaMessage;
+    switch (msg.event) {
+      case "connected":
+        return { event: "connected" };
+      case "start":
+        return {
+          event: "start",
+          streamId: msg.stream_id || "",
+          callId: msg.start?.call_control_id || "",
+        };
+      case "media":
+        return { event: "media", payload: msg.media?.payload || "" };
+      case "stop":
+        return { event: "stop" };
+      case "mark":
+        return { event: "mark", name: msg.mark?.name || "" };
+      case "dtmf":
+        return { event: "dtmf", digit: msg.dtmf?.digit || "" };
+      case "error":
+        return { event: "error", detail: msg.payload?.detail || "unknown error" };
+      default:
+        return null;
+    }
+  },
+  formatAudioMessage(_streamId: string, base64Audio: string) {
+    return { event: "media", media: { payload: base64Audio } };
+  },
+  formatMarkMessage(_streamId: string, name: string) {
+    return { event: "mark", mark: { name } };
+  },
+  formatClearMessage(_streamId: string) {
+    return { event: "clear" };
+  },
+};
+
 /**
  * Configuration for the media stream handler.
  */
 export interface MediaStreamConfig {
   /** STT provider for transcription */
   sttProvider: OpenAIRealtimeSTTProvider;
+  /** Protocol adapter for the telephony provider (defaults to Twilio) */
+  protocol?: MediaStreamProtocol;
   /** Validate whether to accept a media stream for the given call ID */
   shouldAcceptStream?: (params: { callId: string; streamSid: string; token?: string }) => boolean;
   /** Callback when transcript is received */
@@ -53,12 +163,13 @@ type TtsQueueEntry = {
 };
 
 /**
- * Manages WebSocket connections for Twilio media streams.
+ * Manages WebSocket connections for provider media streams.
  */
 export class MediaStreamHandler {
   private wss: WebSocketServer | null = null;
   private sessions = new Map<string, StreamSession>();
   private config: MediaStreamConfig;
+  private protocol: MediaStreamProtocol;
   /** TTS playback queues per stream (serialize audio to prevent overlap) */
   private ttsQueues = new Map<string, TtsQueueEntry[]>();
   /** Whether TTS is currently playing per stream */
@@ -68,6 +179,7 @@ export class MediaStreamHandler {
 
   constructor(config: MediaStreamConfig) {
     this.config = config;
+    this.protocol = config.protocol ?? TwilioProtocol;
   }
 
   /**
@@ -85,7 +197,7 @@ export class MediaStreamHandler {
   }
 
   /**
-   * Handle new WebSocket connection from Twilio.
+   * Handle new WebSocket connection from a telephony provider.
    */
   private async handleConnection(ws: WebSocket, _request: IncomingMessage): Promise<void> {
     let session: StreamSession | null = null;
@@ -93,21 +205,25 @@ export class MediaStreamHandler {
 
     ws.on("message", async (data: Buffer) => {
       try {
-        const message = JSON.parse(data.toString()) as TwilioMediaMessage;
+        const raw = JSON.parse(data.toString()) as unknown;
+        const message = this.protocol.parseMessage(raw);
+        if (!message) {
+          return;
+        }
 
         switch (message.event) {
           case "connected":
-            console.log("[MediaStream] Twilio connected");
+            console.log("[MediaStream] Provider connected");
             break;
 
           case "start":
-            session = await this.handleStart(ws, message, streamToken);
+            session = await this.handleStart(ws, message.streamId, message.callId, streamToken);
             break;
 
           case "media":
-            if (session && message.media?.payload) {
+            if (session && message.payload) {
               // Forward audio to STT
-              const audioBuffer = Buffer.from(message.media.payload, "base64");
+              const audioBuffer = Buffer.from(message.payload, "base64");
               session.sttSession.sendAudio(audioBuffer);
             }
             break;
@@ -140,16 +256,14 @@ export class MediaStreamHandler {
    */
   private async handleStart(
     ws: WebSocket,
-    message: TwilioMediaMessage,
+    streamSid: string,
+    callSid: string,
     streamToken?: string,
   ): Promise<StreamSession | null> {
-    const streamSid = message.streamSid || "";
-    const callSid = message.start?.callSid || "";
-
     console.log(`[MediaStream] Stream started: ${streamSid} (call: ${callSid})`);
     if (!callSid) {
-      console.warn("[MediaStream] Missing callSid; closing stream");
-      ws.close(1008, "Missing callSid");
+      console.warn("[MediaStream] Missing callId; closing stream");
+      ws.close(1008, "Missing callId");
       return null;
     }
     if (
@@ -242,29 +356,24 @@ export class MediaStreamHandler {
    * Audio should be mu-law encoded at 8kHz mono.
    */
   sendAudio(streamSid: string, muLawAudio: Buffer): void {
-    this.sendToStream(streamSid, {
-      event: "media",
+    this.sendToStream(
       streamSid,
-      media: { payload: muLawAudio.toString("base64") },
-    });
+      this.protocol.formatAudioMessage(streamSid, muLawAudio.toString("base64")),
+    );
   }
 
   /**
    * Send a mark event to track audio playback position.
    */
   sendMark(streamSid: string, name: string): void {
-    this.sendToStream(streamSid, {
-      event: "mark",
-      streamSid,
-      mark: { name },
-    });
+    this.sendToStream(streamSid, this.protocol.formatMarkMessage(streamSid, name));
   }
 
   /**
    * Clear audio buffer (interrupt playback).
    */
   clearAudio(streamSid: string): void {
-    this.sendToStream(streamSid, { event: "clear", streamSid });
+    this.sendToStream(streamSid, this.protocol.formatClearMessage(streamSid));
   }
 
   /**
@@ -381,6 +490,10 @@ export class MediaStreamHandler {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Provider-specific WebSocket message types (used by protocol adapters)
+// ---------------------------------------------------------------------------
+
 /**
  * Twilio Media Stream message format.
  */
@@ -407,5 +520,43 @@ interface TwilioMediaMessage {
   };
   mark?: {
     name: string;
+  };
+}
+
+/**
+ * Telnyx Media Stream message format.
+ */
+interface TelnyxMediaMessage {
+  event: "connected" | "start" | "media" | "stop" | "mark" | "dtmf" | "error";
+  sequence_number?: string;
+  stream_id?: string;
+  start?: {
+    user_id?: string;
+    call_control_id: string;
+    call_session_id?: string;
+    from?: string;
+    to?: string;
+    media_format?: {
+      encoding: string;
+      sample_rate: number;
+      channels: number;
+    };
+  };
+  media?: {
+    track?: string;
+    chunk?: string;
+    timestamp?: string;
+    payload?: string;
+  };
+  mark?: {
+    name: string;
+  };
+  dtmf?: {
+    digit: string;
+  };
+  payload?: {
+    code?: number;
+    title?: string;
+    detail?: string;
   };
 }

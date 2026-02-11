@@ -57,6 +57,8 @@ function resolveProvider(config: VoiceCallConfig): VoiceCallProvider {
         {
           allowUnsignedWebhooks:
             config.inboundPolicy === "open" || config.inboundPolicy === "disabled",
+          publicUrl: config.publicUrl,
+          streamPath: config.streaming?.enabled ? config.streaming.streamPath : undefined,
         },
       );
     case "twilio":
@@ -151,12 +153,16 @@ export async function createVoiceCallRuntime(params: {
 
   const webhookUrl = publicUrl ?? localUrl;
 
-  if (publicUrl && provider.name === "twilio") {
-    (provider as TwilioProvider).setPublicUrl(publicUrl);
+  if (publicUrl) {
+    if (provider.name === "twilio") {
+      (provider as TwilioProvider).setPublicUrl(publicUrl);
+    } else if (provider.name === "telnyx") {
+      (provider as TelnyxProvider).setPublicUrl(publicUrl);
+    }
   }
 
-  if (provider.name === "twilio" && config.streaming?.enabled) {
-    const twilioProvider = provider as TwilioProvider;
+  if ((provider.name === "twilio" || provider.name === "telnyx") && config.streaming?.enabled) {
+    const streamProvider = provider as TwilioProvider | TelnyxProvider;
     if (ttsRuntime?.textToSpeechTelephony) {
       try {
         const ttsProvider = createTelephonyTtsProvider({
@@ -164,7 +170,7 @@ export async function createVoiceCallRuntime(params: {
           ttsOverride: config.tts,
           runtime: ttsRuntime,
         });
-        twilioProvider.setTTSProvider(ttsProvider);
+        streamProvider.setTTSProvider(ttsProvider);
         log.info("[voice-call] Telephony TTS provider configured");
       } catch (err) {
         log.warn(
@@ -179,7 +185,7 @@ export async function createVoiceCallRuntime(params: {
 
     const mediaHandler = webhookServer.getMediaStreamHandler();
     if (mediaHandler) {
-      twilioProvider.setMediaStreamHandler(mediaHandler);
+      streamProvider.setMediaStreamHandler(mediaHandler);
       log.info("[voice-call] Media stream handler wired to provider");
     }
   }

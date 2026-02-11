@@ -697,9 +697,18 @@ export class CallManager {
       return;
     }
 
-    // Twilio has provider-specific state for speaking (<Say> fallback) and can
-    // fail for inbound calls; keep existing Twilio behavior unchanged.
+    // Twilio uses media stream connect callback for initial messages.
     if (this.provider.name === "twilio") {
+      return;
+    }
+
+    // When Telnyx has streaming support, defer initial message to the
+    // media stream onConnect callback (same pattern as Twilio).
+    if (
+      this.provider.name === "telnyx" &&
+      "hasStreamingSupport" in this.provider &&
+      (this.provider as { hasStreamingSupport: () => boolean }).hasStreamingSupport()
+    ) {
       return;
     }
 

@@ -6,9 +6,10 @@ import type { CoreConfig } from "./core-bridge.js";
 import type { CallManager } from "./manager.js";
 import type { MediaStreamConfig } from "./media-stream.js";
 import type { VoiceCallProvider } from "./providers/base.js";
+import type { TelnyxProvider } from "./providers/telnyx.js";
 import type { TwilioProvider } from "./providers/twilio.js";
 import type { NormalizedEvent, WebhookContext } from "./types.js";
-import { MediaStreamHandler } from "./media-stream.js";
+import { MediaStreamHandler, TelnyxProtocol } from "./media-stream.js";
 import { OpenAIRealtimeSTTProvider } from "./providers/stt-openai-realtime.js";
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
@@ -69,8 +70,12 @@ export class VoiceCallWebhookServer {
       vadThreshold: this.config.streaming?.vadThreshold,
     });
 
+    // Select the appropriate protocol adapter for the provider
+    const protocol = this.provider.name === "telnyx" ? TelnyxProtocol : undefined;
+
     const streamConfig: MediaStreamConfig = {
       sttProvider,
+      protocol,
       shouldAcceptStream: ({ callId, token }) => {
         const call = this.manager.getCallByProviderCallId(callId);
         if (!call) {
@@ -79,6 +84,12 @@ export class VoiceCallWebhookServer {
         if (this.provider.name === "twilio") {
           const twilio = this.provider as TwilioProvider;
           if (!twilio.isValidStreamToken(callId, token)) {
+            console.warn(`[voice-call] Rejecting media stream: invalid token for ${callId}`);
+            return false;
+          }
+        } else if (this.provider.name === "telnyx") {
+          const telnyx = this.provider as TelnyxProvider;
+          if (!telnyx.isValidStreamToken(callId, token)) {
             console.warn(`[voice-call] Rejecting media stream: invalid token for ${callId}`);
             return false;
           }
@@ -91,6 +102,8 @@ export class VoiceCallWebhookServer {
         // Clear TTS queue on barge-in (user started speaking, interrupt current playback)
         if (this.provider.name === "twilio") {
           (this.provider as TwilioProvider).clearTtsQueue(providerCallId);
+        } else if (this.provider.name === "telnyx") {
+          (this.provider as TelnyxProvider).clearTtsQueue(providerCallId);
         }
 
         // Look up our internal call ID from the provider call ID
@@ -124,6 +137,8 @@ export class VoiceCallWebhookServer {
       onSpeechStart: (providerCallId) => {
         if (this.provider.name === "twilio") {
           (this.provider as TwilioProvider).clearTtsQueue(providerCallId);
+        } else if (this.provider.name === "telnyx") {
+          (this.provider as TelnyxProvider).clearTtsQueue(providerCallId);
         }
       },
       onPartialTranscript: (callId, partial) => {
@@ -134,6 +149,8 @@ export class VoiceCallWebhookServer {
         // Register stream with provider for TTS routing
         if (this.provider.name === "twilio") {
           (this.provider as TwilioProvider).registerCallStream(callId, streamSid);
+        } else if (this.provider.name === "telnyx") {
+          (this.provider as TelnyxProvider).registerCallStream(callId, streamSid);
         }
 
         // Speak initial message if one was provided when call was initiated
@@ -148,6 +165,8 @@ export class VoiceCallWebhookServer {
         console.log(`[voice-call] Media stream disconnected: ${callId}`);
         if (this.provider.name === "twilio") {
           (this.provider as TwilioProvider).unregisterCallStream(callId);
+        } else if (this.provider.name === "telnyx") {
+          (this.provider as TelnyxProvider).unregisterCallStream(callId);
         }
       },
     };

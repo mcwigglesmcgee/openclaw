@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import type { TelnyxConfig } from "../config.js";
+import type { MediaStreamHandler } from "../media-stream.js";
+import type { TelephonyTtsProvider } from "../telephony-tts.js";
 import type {
   EndReason,
   HangupCallInput,
@@ -14,6 +16,7 @@ import type {
   WebhookVerificationResult,
 } from "../types.js";
 import type { VoiceCallProvider } from "./base.js";
+import { chunkAudio } from "../telephony-audio.js";
 
 /**
  * Telnyx Voice API provider implementation.
@@ -24,6 +27,10 @@ import type { VoiceCallProvider } from "./base.js";
 export interface TelnyxProviderOptions {
   /** Allow unsigned webhooks when no public key is configured */
   allowUnsignedWebhooks?: boolean;
+  /** Public URL for WebSocket streaming */
+  publicUrl?: string;
+  /** Path for media stream WebSocket (e.g., /voice/stream) */
+  streamPath?: string;
 }
 
 export class TelnyxProvider implements VoiceCallProvider {
@@ -34,6 +41,17 @@ export class TelnyxProvider implements VoiceCallProvider {
   private readonly publicKey: string | undefined;
   private readonly options: TelnyxProviderOptions;
   private readonly baseUrl = "https://api.telnyx.com/v2";
+
+  /** Current public URL for constructing WebSocket stream URL */
+  private currentPublicUrl: string | null = null;
+  /** Optional telephony TTS provider for streaming TTS */
+  private ttsProvider: TelephonyTtsProvider | null = null;
+  /** Optional media stream handler for sending audio */
+  private mediaStreamHandler: MediaStreamHandler | null = null;
+  /** Map of call_control_id to stream_id for media streams */
+  private callStreamMap = new Map<string, string>();
+  /** Per-call tokens for media stream authentication */
+  private streamAuthTokens = new Map<string, string>();
 
   constructor(config: TelnyxConfig, options: TelnyxProviderOptions = {}) {
     if (!config.apiKey) {
@@ -47,6 +65,120 @@ export class TelnyxProvider implements VoiceCallProvider {
     this.connectionId = config.connectionId;
     this.publicKey = config.publicKey;
     this.options = options;
+
+    if (options.publicUrl) {
+      this.currentPublicUrl = options.publicUrl;
+    }
+  }
+
+  setPublicUrl(url: string): void {
+    this.currentPublicUrl = url;
+  }
+
+  setTTSProvider(provider: TelephonyTtsProvider): void {
+    this.ttsProvider = provider;
+  }
+
+  setMediaStreamHandler(handler: MediaStreamHandler): void {
+    this.mediaStreamHandler = handler;
+  }
+
+  registerCallStream(callControlId: string, streamId: string): void {
+    this.callStreamMap.set(callControlId, streamId);
+  }
+
+  unregisterCallStream(callControlId: string): void {
+    this.callStreamMap.delete(callControlId);
+  }
+
+  isValidStreamToken(callControlId: string, token?: string): boolean {
+    const expected = this.streamAuthTokens.get(callControlId);
+    if (!expected || !token) {
+      return false;
+    }
+    if (expected.length !== token.length) {
+      const dummy = Buffer.from(expected);
+      crypto.timingSafeEqual(dummy, dummy);
+      return false;
+    }
+    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(token));
+  }
+
+  /**
+   * Clear TTS queue for a call (barge-in).
+   */
+  clearTtsQueue(callControlId: string): void {
+    const streamId = this.callStreamMap.get(callControlId);
+    if (streamId && this.mediaStreamHandler) {
+      this.mediaStreamHandler.clearTtsQueue(streamId);
+    }
+  }
+
+  /**
+   * Whether this provider has active streaming support configured.
+   * Used by the call manager to determine whether to defer initial messages
+   * to the stream connect callback.
+   */
+  hasStreamingSupport(): boolean {
+    return this.mediaStreamHandler !== null && this.getStreamUrl() !== null;
+  }
+
+  /**
+   * Get the WebSocket URL for media streaming.
+   */
+  private getStreamUrl(): string | null {
+    if (!this.currentPublicUrl || !this.options.streamPath) {
+      return null;
+    }
+    const url = new URL(this.currentPublicUrl);
+    const wsOrigin = url.origin.replace(/^https:\/\//, "wss://").replace(/^http:\/\//, "ws://");
+    const streamPath = this.options.streamPath.startsWith("/")
+      ? this.options.streamPath
+      : `/${this.options.streamPath}`;
+    return `${wsOrigin}${streamPath}`;
+  }
+
+  private getStreamAuthToken(callControlId: string): string {
+    const existing = this.streamAuthTokens.get(callControlId);
+    if (existing) {
+      return existing;
+    }
+    const token = crypto.randomBytes(16).toString("base64url");
+    this.streamAuthTokens.set(callControlId, token);
+    return token;
+  }
+
+  private getStreamUrlForCall(callControlId: string): string | null {
+    const baseUrl = this.getStreamUrl();
+    if (!baseUrl) {
+      return null;
+    }
+    const token = this.getStreamAuthToken(callControlId);
+    const url = new URL(baseUrl);
+    url.searchParams.set("token", token);
+    return url.toString();
+  }
+
+  /**
+   * Start media streaming on a call via Telnyx streaming_start API.
+   * Telnyx will open a WebSocket back to our server with bidirectional audio.
+   */
+  async startMediaStream(providerCallId: string): Promise<void> {
+    const streamUrl = this.getStreamUrlForCall(providerCallId);
+    if (!streamUrl) {
+      console.warn("[telnyx] Cannot start media stream: no public URL or stream path configured");
+      return;
+    }
+
+    console.log(`[telnyx] Starting media stream for ${providerCallId} -> ${streamUrl}`);
+    await this.apiRequest(`/calls/${providerCallId}/actions/streaming_start`, {
+      stream_url: streamUrl,
+      stream_track: "inbound_track",
+      stream_bidirectional_mode: "rtp",
+      stream_bidirectional_codec: "PCMU",
+      stream_bidirectional_sampling_rate: 8000,
+      command_id: crypto.randomUUID(),
+    });
   }
 
   /**
@@ -203,6 +335,22 @@ export class TelnyxProvider implements VoiceCallProvider {
         return { ...baseEvent, type: "call.ringing" };
 
       case "call.answered":
+        // Start media streaming for outbound calls when answered (non-blocking).
+        // Inbound calls start streaming in answerCall().
+        if (
+          data.payload?.direction !== "incoming" &&
+          data.payload?.call_control_id &&
+          this.hasStreamingSupport()
+        ) {
+          setTimeout(() => {
+            this.startMediaStream(data.payload!.call_control_id!).catch((err) => {
+              console.warn(
+                `[telnyx] Failed to start media stream on answered:`,
+                err instanceof Error ? err.message : err,
+              );
+            });
+          }, 500);
+        }
         return { ...baseEvent, type: "call.answered" };
 
       case "call.bridged":
@@ -225,6 +373,10 @@ export class TelnyxProvider implements VoiceCallProvider {
         };
 
       case "call.hangup":
+        // Clean up streaming state
+        if (data.payload?.call_control_id) {
+          this.streamAuthTokens.delete(data.payload.call_control_id);
+        }
         return {
           ...baseEvent,
           type: "call.ended",
@@ -237,6 +389,17 @@ export class TelnyxProvider implements VoiceCallProvider {
           type: "call.dtmf",
           digits: data.payload?.digit || "",
         };
+
+      // Streaming events are informational; no normalized event needed
+      case "streaming.started":
+        console.log(`[telnyx] Streaming started for call ${data.payload?.call_control_id}`);
+        return null;
+      case "streaming.stopped":
+        console.log(`[telnyx] Streaming stopped for call ${data.payload?.call_control_id}`);
+        return null;
+      case "streaming.failed":
+        console.warn(`[telnyx] Streaming failed for call ${data.payload?.call_control_id}`);
+        return null;
 
       default:
         return null;
@@ -302,11 +465,25 @@ export class TelnyxProvider implements VoiceCallProvider {
 
   /**
    * Answer an inbound call via Telnyx API.
+   * If streaming is configured, starts media streaming after answering.
    */
   async answerCall(providerCallId: string): Promise<void> {
     await this.apiRequest(`/calls/${providerCallId}/actions/answer`, {
       command_id: crypto.randomUUID(),
     });
+
+    // Start media streaming if configured (non-blocking)
+    if (this.mediaStreamHandler && this.getStreamUrl()) {
+      // Small delay to let the call fully connect before starting stream
+      setTimeout(() => {
+        this.startMediaStream(providerCallId).catch((err) => {
+          console.warn(
+            `[telnyx] Failed to start media stream after answer:`,
+            err instanceof Error ? err.message : err,
+          );
+        });
+      }, 500);
+    }
   }
 
   /**
@@ -321,14 +498,67 @@ export class TelnyxProvider implements VoiceCallProvider {
   }
 
   /**
-   * Play TTS audio via Telnyx speak action.
+   * Play TTS audio.
+   *
+   * Two modes:
+   * 1. Streaming TTS: If TTS provider and media stream are active, generates
+   *    audio via core TTS and streams it through the WebSocket (preferred).
+   * 2. Telnyx speak: Falls back to Telnyx's native speak action.
    */
   async playTts(input: PlayTtsInput): Promise<void> {
+    // Try telephony TTS via media stream first (if configured)
+    const streamId = this.callStreamMap.get(input.providerCallId);
+    if (this.ttsProvider && this.mediaStreamHandler && streamId) {
+      try {
+        await this.playTtsViaStream(input.text, streamId);
+        return;
+      } catch (err) {
+        console.warn(
+          `[telnyx] Streaming TTS failed, falling back to native speak:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+
+    // Fallback to Telnyx native speak action
     await this.apiRequest(`/calls/${input.providerCallId}/actions/speak`, {
       command_id: crypto.randomUUID(),
       payload: input.text,
       voice: input.voice || "female",
       language: input.locale || "en-US",
+    });
+  }
+
+  /**
+   * Play TTS via core TTS engine and Telnyx media stream.
+   * Generates mu-law audio, chunks it, and streams via WebSocket.
+   */
+  private async playTtsViaStream(text: string, streamId: string): Promise<void> {
+    if (!this.ttsProvider || !this.mediaStreamHandler) {
+      throw new Error("TTS provider and media stream handler required");
+    }
+
+    const CHUNK_SIZE = 160; // 20ms at 8kHz mu-law
+    const CHUNK_DELAY_MS = 20;
+
+    const handler = this.mediaStreamHandler;
+    const ttsProvider = this.ttsProvider;
+    await handler.queueTts(streamId, async (signal) => {
+      const muLawAudio = await ttsProvider.synthesizeForTelephony(text);
+      for (const chunk of chunkAudio(muLawAudio, CHUNK_SIZE)) {
+        if (signal.aborted) {
+          break;
+        }
+        handler.sendAudio(streamId, chunk);
+        await new Promise((resolve) => setTimeout(resolve, CHUNK_DELAY_MS));
+        if (signal.aborted) {
+          break;
+        }
+      }
+
+      if (!signal.aborted) {
+        handler.sendMark(streamId, `tts-${Date.now()}`);
+      }
     });
   }
 
