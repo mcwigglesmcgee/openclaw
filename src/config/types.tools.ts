@@ -336,8 +336,8 @@ export type ToolsConfig = {
     search?: {
       /** Enable web search tool (default: true when API key is present). */
       enabled?: boolean;
-      /** Search provider ("brave", "perplexity", or "grok"). */
-      provider?: "brave" | "perplexity" | "grok";
+      /** Search provider ("brave", "perplexity", "grok", or "octen"). */
+      provider?: "brave" | "perplexity" | "grok" | "octen";
       /** Brave Search API key (optional; defaults to BRAVE_API_KEY env var). */
       apiKey?: string;
       /** Default search results count (1-10). */
@@ -363,6 +363,13 @@ export type ToolsConfig = {
         model?: string;
         /** Include inline citations in response text as markdown links (default: false). */
         inlineCitations?: boolean;
+      };
+      /** Octen-specific configuration (used when provider="octen"). */
+      octen?: {
+        /** API key for Octen (defaults to OCTEN_API_KEY env var). */
+        apiKey?: string;
+        /** Base URL for API requests (defaults to https://api.octen.ai). */
+        baseUrl?: string;
       };
     };
     fetch?: {

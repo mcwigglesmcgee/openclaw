@@ -10,6 +10,9 @@ const {
   resolveGrokApiKey,
   resolveGrokModel,
   resolveGrokInlineCitations,
+  resolveOctenApiKey,
+  resolveOctenBaseUrl,
+  resolveSearchProvider,
   extractGrokContent,
 } = __testing;
 
@@ -161,5 +164,35 @@ describe("web_search grok response parsing", () => {
     expect(extractGrokContent({ output_text: "hello from output_text" })).toBe(
       "hello from output_text",
     );
+  });
+});
+
+describe("web_search octen config resolution", () => {
+  it("uses config apiKey when provided", () => {
+    expect(resolveOctenApiKey({ apiKey: "octen-test-key" })).toBe("octen-test-key");
+  });
+
+  it("uses env apiKey when config is absent", () => {
+    const previous = process.env.OCTEN_API_KEY;
+    try {
+      process.env.OCTEN_API_KEY = "octen-env-key";
+      expect(resolveOctenApiKey({})).toBe("octen-env-key");
+      expect(resolveOctenApiKey(undefined)).toBe("octen-env-key");
+    } finally {
+      if (previous === undefined) {
+        delete process.env.OCTEN_API_KEY;
+      } else {
+        process.env.OCTEN_API_KEY = previous;
+      }
+    }
+  });
+
+  it("uses the default baseUrl when not configured", () => {
+    expect(resolveOctenBaseUrl({})).toBe("https://api.octen.ai");
+    expect(resolveOctenBaseUrl(undefined)).toBe("https://api.octen.ai");
+  });
+
+  it("accepts an explicit octen provider selection", () => {
+    expect(resolveSearchProvider({ provider: "octen" } as never)).toBe("octen");
   });
 });

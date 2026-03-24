@@ -18,7 +18,7 @@ import {
   writeCache,
 } from "./web-shared.js";
 
-const SEARCH_PROVIDERS = ["brave", "perplexity", "grok"] as const;
+const SEARCH_PROVIDERS = ["brave", "perplexity", "grok", "octen"] as const;
 const DEFAULT_SEARCH_COUNT = 5;
 const MAX_SEARCH_COUNT = 10;
 
@@ -31,6 +31,8 @@ const OPENROUTER_KEY_PREFIXES = ["sk-or-"];
 
 const XAI_API_ENDPOINT = "https://api.x.ai/v1/responses";
 const DEFAULT_GROK_MODEL = "grok-4-1-fast";
+const DEFAULT_OCTEN_BASE_URL = "https://api.octen.ai";
+const OCTEN_SEARCH_ENDPOINT = "/search";
 
 const SEARCH_CACHE = new Map<string, CacheEntry<Record<string, unknown>>>();
 const BRAVE_FRESHNESS_SHORTCUTS = new Set(["pd", "pw", "pm", "py"]);
@@ -102,6 +104,11 @@ type GrokConfig = {
   inlineCitations?: boolean;
 };
 
+type OctenConfig = {
+  apiKey?: string;
+  baseUrl?: string;
+};
+
 type GrokSearchResponse = {
   output?: Array<{
     type?: string;
@@ -127,6 +134,22 @@ type PerplexitySearchResponse = {
     };
   }>;
   citations?: string[];
+};
+
+type OctenSearchResult = {
+  title?: string;
+  url?: string;
+  highlight?: string;
+  full_content?: string;
+  time_published?: string;
+};
+
+type OctenSearchResponse = {
+  code?: number;
+  msg?: string;
+  data?: {
+    results?: OctenSearchResult[];
+  };
 };
 
 type PerplexityBaseUrlHint = "direct" | "openrouter";
@@ -184,6 +207,14 @@ function missingSearchKeyPayload(provider: (typeof SEARCH_PROVIDERS)[number]) {
       docs: "https://docs.openclaw.ai/tools/web",
     };
   }
+  if (provider === "octen") {
+    return {
+      error: "missing_octen_api_key",
+      message:
+        "web_search (octen) needs an Octen API key. Set OCTEN_API_KEY in the Gateway environment, or configure tools.web.search.octen.apiKey.",
+      docs: "https://docs.openclaw.ai/tools/web",
+    };
+  }
   return {
     error: "missing_brave_api_key",
     message: `web_search needs a Brave Search API key. Run \`${formatCliCommand("openclaw configure --section web")}\` to store it, or set BRAVE_API_KEY in the Gateway environment.`,
@@ -201,6 +232,9 @@ function resolveSearchProvider(search?: WebSearchConfig): (typeof SEARCH_PROVIDE
   }
   if (raw === "grok") {
     return "grok";
+  }
+  if (raw === "octen") {
+    return "octen";
   }
   if (raw === "brave") {
     return "brave";
@@ -344,6 +378,32 @@ function resolveGrokModel(grok?: GrokConfig): string {
 
 function resolveGrokInlineCitations(grok?: GrokConfig): boolean {
   return grok?.inlineCitations === true;
+}
+
+function resolveOctenConfig(search?: WebSearchConfig): OctenConfig {
+  if (!search || typeof search !== "object") {
+    return {};
+  }
+  const octen = "octen" in search ? search.octen : undefined;
+  if (!octen || typeof octen !== "object") {
+    return {};
+  }
+  return octen as OctenConfig;
+}
+
+function resolveOctenApiKey(octen?: OctenConfig): string | undefined {
+  const fromConfig = normalizeApiKey(octen?.apiKey);
+  if (fromConfig) {
+    return fromConfig;
+  }
+  const fromEnv = normalizeApiKey(process.env.OCTEN_API_KEY);
+  return fromEnv || undefined;
+}
+
+function resolveOctenBaseUrl(octen?: OctenConfig): string {
+  const fromConfig =
+    octen && "baseUrl" in octen && typeof octen.baseUrl === "string" ? octen.baseUrl.trim() : "";
+  return fromConfig || DEFAULT_OCTEN_BASE_URL;
 }
 
 function resolveSearchCount(value: unknown, fallback: number): number {
@@ -501,6 +561,57 @@ async function runGrokSearch(params: {
   return { content, citations, inlineCitations };
 }
 
+async function runOctenSearch(params: {
+  query: string;
+  count: number;
+  apiKey: string;
+  baseUrl: string;
+  timeoutSeconds: number;
+}): Promise<Record<string, unknown>> {
+  const endpoint = `${params.baseUrl.trim().replace(/\/$/, "")}${OCTEN_SEARCH_ENDPOINT}`;
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": params.apiKey,
+    },
+    body: JSON.stringify({
+      query: params.query,
+      count: params.count,
+    }),
+    signal: withTimeout(undefined, params.timeoutSeconds * 1000),
+  });
+
+  if (!res.ok) {
+    const detail = await readResponseText(res);
+    throw new Error(`Octen API error (${res.status}): ${detail || res.statusText}`);
+  }
+
+  const data = (await res.json()) as OctenSearchResponse;
+  if (data.code !== undefined && data.code !== 0) {
+    throw new Error(`Octen API error (code ${data.code}): ${data.msg || "unknown error"}`);
+  }
+
+  const results = Array.isArray(data.data?.results) ? (data.data?.results ?? []) : [];
+  return {
+    query: params.query,
+    provider: "octen",
+    count: results.length,
+    results: results.map((entry) => {
+      const title = entry.title ?? "";
+      const description = entry.highlight || entry.full_content || "";
+      const url = entry.url ?? "";
+      return {
+        title: title ? wrapWebContent(title, "web_search") : "",
+        url,
+        description: description ? wrapWebContent(description, "web_search") : "",
+        published: entry.time_published || undefined,
+        siteName: resolveSiteName(url) || undefined,
+      };
+    }),
+  };
+}
+
 async function runWebSearch(params: {
   query: string;
   count: number;
@@ -516,13 +627,16 @@ async function runWebSearch(params: {
   perplexityModel?: string;
   grokModel?: string;
   grokInlineCitations?: boolean;
+  octenBaseUrl?: string;
 }): Promise<Record<string, unknown>> {
   const cacheKey = normalizeCacheKey(
     params.provider === "brave"
       ? `${params.provider}:${params.query}:${params.count}:${params.country || "default"}:${params.search_lang || "default"}:${params.ui_lang || "default"}:${params.freshness || "default"}`
       : params.provider === "perplexity"
         ? `${params.provider}:${params.query}:${params.perplexityBaseUrl ?? DEFAULT_PERPLEXITY_BASE_URL}:${params.perplexityModel ?? DEFAULT_PERPLEXITY_MODEL}`
-        : `${params.provider}:${params.query}:${params.grokModel ?? DEFAULT_GROK_MODEL}:${String(params.grokInlineCitations ?? false)}`,
+        : params.provider === "grok"
+          ? `${params.provider}:${params.query}:${params.grokModel ?? DEFAULT_GROK_MODEL}:${String(params.grokInlineCitations ?? false)}`
+          : `${params.provider}:${params.query}:${params.count}:${params.octenBaseUrl ?? DEFAULT_OCTEN_BASE_URL}`,
   );
   const cached = readCache(SEARCH_CACHE, cacheKey);
   if (cached) {
@@ -569,6 +683,21 @@ async function runWebSearch(params: {
       content: wrapWebContent(content),
       citations,
       inlineCitations,
+    };
+    writeCache(SEARCH_CACHE, cacheKey, payload, params.cacheTtlMs);
+    return payload;
+  }
+
+  if (params.provider === "octen") {
+    const payload = {
+      ...(await runOctenSearch({
+        query: params.query,
+        count: params.count,
+        apiKey: params.apiKey,
+        baseUrl: params.octenBaseUrl ?? DEFAULT_OCTEN_BASE_URL,
+        timeoutSeconds: params.timeoutSeconds,
+      })),
+      tookMs: Date.now() - start,
     };
     writeCache(SEARCH_CACHE, cacheKey, payload, params.cacheTtlMs);
     return payload;
@@ -647,13 +776,16 @@ export function createWebSearchTool(options?: {
   const provider = resolveSearchProvider(search);
   const perplexityConfig = resolvePerplexityConfig(search);
   const grokConfig = resolveGrokConfig(search);
+  const octenConfig = resolveOctenConfig(search);
 
   const description =
     provider === "perplexity"
       ? "Search the web using Perplexity Sonar (direct or via OpenRouter). Returns AI-synthesized answers with citations from real-time web search."
       : provider === "grok"
         ? "Search the web using xAI Grok. Returns AI-synthesized answers with citations from real-time web search."
-        : "Search the web using Brave Search API. Supports region-specific and localized search via country and language parameters. Returns titles, URLs, and snippets for fast research.";
+        : provider === "octen"
+          ? "Search the web using Octen. Returns titles, URLs, highlights, and extracted content snippets from live web search."
+          : "Search the web using Brave Search API. Supports region-specific and localized search via country and language parameters. Returns titles, URLs, and snippets for fast research.";
 
   return {
     label: "Web Search",
@@ -668,7 +800,9 @@ export function createWebSearchTool(options?: {
           ? perplexityAuth?.apiKey
           : provider === "grok"
             ? resolveGrokApiKey(grokConfig)
-            : resolveSearchApiKey(search);
+            : provider === "octen"
+              ? resolveOctenApiKey(octenConfig)
+              : resolveSearchApiKey(search);
 
       if (!apiKey) {
         return jsonResult(missingSearchKeyPayload(provider));
@@ -716,6 +850,7 @@ export function createWebSearchTool(options?: {
         perplexityModel: resolvePerplexityModel(perplexityConfig),
         grokModel: resolveGrokModel(grokConfig),
         grokInlineCitations: resolveGrokInlineCitations(grokConfig),
+        octenBaseUrl: resolveOctenBaseUrl(octenConfig),
       });
       return jsonResult(result);
     },
@@ -731,5 +866,8 @@ export const __testing = {
   resolveGrokApiKey,
   resolveGrokModel,
   resolveGrokInlineCitations,
+  resolveOctenApiKey,
+  resolveOctenBaseUrl,
+  resolveSearchProvider,
   extractGrokContent,
 } as const;
